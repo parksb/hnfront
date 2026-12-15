@@ -1,0 +1,52 @@
+{
+  "updated_at": "2026-12-15T09:00:24.156688+00:00",
+  "order": [
+    "50896804",
+    "50895419",
+    "50891222"
+  ],
+  "stories": {
+    "50896804": {
+      "id": "50896804",
+      "title": "MacBooks can feel what you type: read keystrokes from the built-in motion sensor",
+      "url": "https://github.com/ds-kimi/keytremor",
+      "comments_url": "https://news.ycombinator.com/item?id=50896804",
+      "points": 313,
+      "comments": 94,
+      "published_at": "2026-12-14T20:43:21+00:00",
+      "source_status": "article",
+      "thumbnail": "https://opengraph.githubassets.com/2421dc215bb45da2e24f208ac4ae409155967e890812e672b1389510987cbb00/ds-kimi/keytremor",
+      "title_ko": "맥북은 입력하는 내용을 느낄 수 있다: 내장된 모션 센서로 키 입력 읽기",
+      "summary": "애플 실리콘 맥북의 내장 모션 센서가 키보드 입력 시 발생하는 미세한 진동을 감지해 입력 내용을 유추할 수 있는 도구인 keytremor가 공개됐다. macOS에서는 권한 요청 없이 앱이 초당 800번 센서 데이터를 읽을 수 있으며, 소형 신경망과 언어 모델을 통해 3분에서 15분 정도의 입력 학습만으로도 높은 정확도로 타이핑 내용을 복원한다.",
+      "translation_method": "single-story-v1"
+    },
+    "50895419": {
+      "id": "50895419",
+      "title": "Technical Review at Oxide",
+      "url": "https://rfd.shared.oxide.computer/rfd/0801",
+      "comments_url": "https://news.ycombinator.com/item?id=50895419",
+      "points": 358,
+      "comments": 107,
+      "published_at": "2026-12-14T19:25:33+00:00",
+      "source_status": "article",
+      "thumbnail": null,
+      "title_ko": "Oxide의 기술 검토",
+      "summary": "Oxide는 고객에게 최고의 제품을 전달하기 위해 아이디어 검토부터 코드 리뷰, 아키텍처 및 설계도 검토까지 다양한 형식의 철저한 검토 과정을 거친다. LLM 시대에도 코드와 산출물의 중요성이 굳건하다고 믿으며, 검토는 고객과 미래의 자신들에 대한 책임감의 핵심 표현이다.",
+      "translation_method": "single-story-v1"
+    },
+    "50891222": {
+      "id": "50891222",
+      "title": "Service Degradation on Microsoft 365",
+      "url": "https://status.cloud.microsoft/#2026-12-14",
+      "comments_url": "https://news.ycombinator.com/item?id=50891222",
+      "points": 292,
+      "comments": 122,
+      "published_at": "2026-12-14T15:21:29+00:00",
+      "source_status": "unavailable",
+      "thumbnail": null,
+      "title_ko": "Microsoft 365 서비스 성능 저하",
+      "summary": "",
+      "translation_method": "single-story-v1"
+    }
+  }
+}

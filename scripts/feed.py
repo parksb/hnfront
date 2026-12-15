@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from shutil import copytree
 from string import Template
+from time import sleep
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
@@ -22,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HN_API_URL = "https://hacker-news.firebaseio.com/v0"
 HN_HOST = "news.ycombinator.com"
 FEED_FILE = "data/feed.json"
+FEED_RELEASE_TAG = "feed-data"
+FEED_ASSET_NAME = "feed.json"
+UPLOAD_RETRIES = 2
 RUN_FILE = ".cache/run.json"
 INPUT_FILE = ".cache/input.jsonl"
 TRANSLATIONS_FILE = ".cache/translations.json"
@@ -69,12 +73,49 @@ def write_json(path, value):
     write_text(path, json_text(value))
 
 
+def feed_path(path=None):
+    return Path(path) if path is not None else ROOT / FEED_FILE
+
+
+def validate_feed(feed):
+    require(isinstance(feed, dict), "Feed must be a JSON object")
+    require(isinstance(feed.get("updated_at"), str), "Feed updated_at must be a string")
+    require(isinstance(feed.get("order"), list), "Feed order must be a list")
+    require(isinstance(feed.get("stories"), dict), "Feed stories must be an object")
+    require(
+        all(
+            isinstance(item_id, str) and item_id in feed["stories"]
+            for item_id in feed["order"]
+        ),
+        "Feed order references unknown stories",
+    )
+    return feed
+
+
+def read_feed(path=None):
+    target = feed_path(path)
+    require(
+        target.exists(),
+        f"Feed file not found: {target}; run `scripts/feed.py pull` first",
+    )
+    return validate_feed(read_json(target))
+
+
+def empty_feed():
+    return {"updated_at": "", "order": [], "stories": {}}
+
+
 def content_hash(content):
     return sha256(content).hexdigest()
 
 
 def feed_fingerprint():
-    return content_hash((ROOT / FEED_FILE).read_bytes())
+    target = ROOT / FEED_FILE
+    require(
+        target.exists(),
+        f"Feed file not found: {target}; run `scripts/feed.py pull` first",
+    )
+    return content_hash(target.read_bytes())
 
 
 def utc_now():
@@ -803,59 +844,124 @@ def render(feed, published_at):
     )
 
 
-def git(*args):
-    result = subprocess.run(
-        ["git", "-c", "core.fsmonitor=false", *args],
-        cwd=ROOT,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def run_gh(*args, check=True):
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            cwd=ROOT,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        raise ValueError("gh CLI is required for release storage") from None
 
-    if result.returncode:
-        message = result.stderr.strip()[:1500] or f"git {args[0]} failed"
+    if check and result.returncode:
+        message = result.stderr.strip()[:1500] or f"gh {args[0]} failed"
         raise ValueError(message)
 
-    return result.stdout.rstrip("\n")
+    return result
 
 
-def changed_paths():
-    commands = [
-        ("diff", "--name-only", "-z"),
-        ("diff", "--cached", "--name-only", "-z"),
-        ("ls-files", "--others", "--exclude-standard", "-z"),
-    ]
-    paths: set[str] = set()
+def release_not_found(stderr):
+    return "release not found" in stderr.lower()
 
-    for command in commands:
-        paths.update(path for path in git(*command).split("\0") if path)
 
-    return paths
+def inspect_feed_release(tag=FEED_RELEASE_TAG):
+    result = run_gh("release", "view", tag, "--json", "isDraft,assets", check=False)
+
+    if result.returncode == 0:
+        release = json.loads(result.stdout)
+        require(
+            isinstance(release, dict) and release.get("isDraft") is True,
+            f"Release {tag!r} must be a draft release",
+        )
+        return release
+
+    if release_not_found(result.stderr):
+        return None
+
+    message = result.stderr.strip()[:1500] or "gh release view failed"
+    raise ValueError(message)
 
 
 def push_preflight():
-    require(
-        not changed_paths() - {FEED_FILE},
-        "Unrelated working-tree changes; use a clean clone",
+    return inspect_feed_release()
+
+
+def pull_feed(tag=FEED_RELEASE_TAG, allow_missing=False):
+    target = ROOT / FEED_FILE
+    release = inspect_feed_release(tag)
+    assets = (
+        {
+            asset.get("name")
+            for asset in release.get("assets", [])
+            if isinstance(asset, dict)
+        }
+        if release is not None
+        else set()
     )
-    branch = git("symbolic-ref", "--short", "HEAD")
-    git("remote", "get-url", "origin")
-    return branch
+
+    if release is None or FEED_ASSET_NAME not in assets:
+        if allow_missing:
+            write_json(target, empty_feed())
+            return {"pulled": False, "articles": 0, "stories": 0}
+
+        raise ValueError(
+            f"Draft release {tag!r} asset {FEED_ASSET_NAME!r} not found; "
+            "run `scripts/feed.py push` to seed it"
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+
+    try:
+        run_gh(
+            "release",
+            "download",
+            tag,
+            "--pattern",
+            FEED_ASSET_NAME,
+            "--output",
+            str(temporary),
+            "--clobber",
+        )
+        feed = validate_feed(read_json(temporary))
+        temporary.replace(target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+    return {
+        "pulled": True,
+        "articles": len(feed["order"]),
+        "stories": len(feed["stories"]),
+    }
 
 
-def distribution_commit_message(published_at):
-    instant = datetime.fromisoformat(published_at).astimezone(timezone.utc)
-    return f"dist: {instant.isoformat(timespec='seconds')}"
+def upload_feed_asset(tag=FEED_RELEASE_TAG, release=None, check_release=True):
+    feed = read_feed()
+    existing = inspect_feed_release(tag) if check_release else release
+    asset_path = str(ROOT / FEED_FILE)
 
+    if existing is None:
+        run_gh("release", "create", tag, asset_path, "--draft", "--notes", "")
+    else:
+        for attempt in range(UPLOAD_RETRIES + 1):
+            try:
+                run_gh("release", "upload", tag, asset_path, "--clobber")
+                break
+            except ValueError:
+                if attempt == UPLOAD_RETRIES:
+                    raise
+                sleep(attempt + 1)
 
-def commit_and_push(branch, published_at):
-    git("add", "--", FEED_FILE)
-
-    if git("diff", "--cached", "--name-only"):
-        git("commit", "-m", distribution_commit_message(published_at))
-
-    git("push", "origin", f"HEAD:refs/heads/{branch}")
+    return {
+        "articles": len(feed["order"]),
+        "stories": len(feed["stories"]),
+        "created": existing is None,
+    }
 
 
 def prepare(source_chars=2400, refresh=False):
@@ -869,7 +975,7 @@ def prepare(source_chars=2400, refresh=False):
             "resumed": True,
         }
 
-    cache = index_translations(read_json(ROOT / FEED_FILE)["stories"])
+    cache = index_translations(read_feed()["stories"])
     articles = collect_articles(cache)
     requests = translation_requests(articles, cache, source_chars)
     input_text = json_lines(requests)
@@ -920,32 +1026,45 @@ def translate():
 
 
 def publish(push=False):
-    branch = push_preflight() if push else None
+    release = push_preflight() if push else None
     run = read_json(ROOT / RUN_FILE)
+    current_fingerprint = feed_fingerprint()
     accepted_hashes = {run["base"], run.get("published_hash")}
 
     require(
-        feed_fingerprint() in accepted_hashes,
+        current_fingerprint in accepted_hashes,
         "Feed changed since prepare; run prepare --refresh",
     )
 
     result = read_json(ROOT / TRANSLATIONS_FILE)
     translations = validate_summaries(result, run)
-    previous = read_json(ROOT / FEED_FILE)
+    previous = read_feed()
     state = apply_translations(previous, run, translations)
+    changed = state != previous
+    retrying_upload = (
+        run.get("published_hash") == current_fingerprint
+        and run.get("uploaded_hash") != current_fingerprint
+    )
 
-    write_json(ROOT / FEED_FILE, state)
-    run["published_hash"] = feed_fingerprint()
+    if changed:
+        write_json(ROOT / FEED_FILE, state)
+
+    published_hash = feed_fingerprint()
+    run["published_hash"] = published_hash
     write_json(ROOT / RUN_FILE, run)
 
-    if push:
-        commit_and_push(branch, state["updated_at"])
+    should_upload = push and (changed or release is None or retrying_upload)
+
+    if should_upload:
+        upload_feed_asset(release=release, check_release=False)
+        run["uploaded_hash"] = published_hash
+        write_json(ROOT / RUN_FILE, run)
 
     return {
         "articles": len(state["order"]),
         "translated": len(translations),
-        "changed": state != previous,
-        "pushed": push,
+        "changed": changed,
+        "pushed": should_upload,
     }
 
 
@@ -959,9 +1078,9 @@ def update(source_chars=2400, refresh=False, push=False):
     return publish(push=push)
 
 
-def build_site():
+def build_site(feed_file=None):
     site = ROOT / SITE_DIRECTORY
-    feed = read_json(ROOT / FEED_FILE)
+    feed = read_feed(feed_file)
     page = render(feed, utc_now())
 
     write_text(site / "index.html", page)
@@ -977,7 +1096,7 @@ def parse_arguments():
     )
     parser.add_argument(
         "command",
-        choices=["update", "prepare", "translate", "publish", "render"],
+        choices=["pull", "push", "update", "prepare", "translate", "publish", "render"],
     )
     parser.add_argument(
         "--source-chars",
@@ -989,7 +1108,18 @@ def parse_arguments():
         "--refresh", action="store_true", help="Replace an unfinished preparation"
     )
     parser.add_argument(
-        "--push", action="store_true", help="Commit and push translation data"
+        "--push",
+        action="store_true",
+        help="Upload translation data to the draft release",
+    )
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Initialize an empty local feed if the draft release has no asset yet",
+    )
+    parser.add_argument(
+        "--feed",
+        help="Path to the feed JSON file for render (default: data/feed.json)",
     )
     arguments = parser.parse_args()
 
@@ -999,11 +1129,19 @@ def parse_arguments():
     if arguments.push and arguments.command not in {"update", "publish"}:
         parser.error("--push is only valid with update or publish")
 
+    if arguments.allow_missing and arguments.command != "pull":
+        parser.error("--allow-missing is only valid with pull")
+
+    if arguments.feed is not None and arguments.command != "render":
+        parser.error("--feed is only valid with render")
+
     return arguments
 
 
 def report_result(command, result):
     output_fields = {
+        "pull": ("pulled", "articles", "stories"),
+        "push": ("articles", "stories"),
         "update": ("articles", "translated"),
         "prepare": ("run", "pending"),
         "translate": ("translated",),
@@ -1035,7 +1173,11 @@ def report_error(error):
 def main():
     arguments = parse_arguments()
 
-    if arguments.command == "update":
+    if arguments.command == "pull":
+        result = pull_feed(allow_missing=arguments.allow_missing)
+    elif arguments.command == "push":
+        result = upload_feed_asset()
+    elif arguments.command == "update":
         result = update(
             source_chars=arguments.source_chars,
             refresh=arguments.refresh,
@@ -1051,7 +1193,7 @@ def main():
     elif arguments.command == "publish":
         result = publish(push=arguments.push)
     else:
-        result = build_site()
+        result = build_site(feed_file=arguments.feed)
 
     report_result(arguments.command, result)
 

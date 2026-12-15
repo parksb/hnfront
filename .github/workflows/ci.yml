@@ -71,7 +71,7 @@ jobs:
         run: uv python install
 
       - name: Render static site
-        run: uv run --locked --no-dev python scripts/feed.py render
+        run: uv run --locked --no-dev python scripts/feed.py render --feed data/sample.json
 
       - name: Verify rendered site
         run: |
