@@ -565,6 +565,15 @@ def translation_title(title, original):
     except ValueError:
         return original
 
+    if (
+        title.endswith(".")
+        and not title.endswith("..")
+        and not original.rstrip().endswith(".")
+    ):
+        stripped = title[:-1].rstrip()
+        if stripped:
+            title = stripped
+
     return title
 
 

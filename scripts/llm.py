@@ -11,9 +11,64 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-MAX_REQUEST_RETRIES = 3
+MAX_REQUEST_RETRIES = 5
+MAX_TRANSLATION_ATTEMPTS = 2
 REQUEST_INTERVAL_SECONDS = 4.1
 _next_request_at = 0.0
+HANGUL_RE = re.compile(r"[가-힣]")
+LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9'-]*")
+HN_PREFIX_RE = re.compile(r"^(?:Show|Ask|Tell|Launch)\s+HN:\s*", re.IGNORECASE)
+HN_TAG_RE = re.compile(r"(?:\s*\[(?:pdf|video|audio)\]|\s*\(\d{4}\))+$", re.IGNORECASE)
+ENGLISH_PROSE_WORDS = {
+    "a",
+    "about",
+    "after",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "before",
+    "by",
+    "can",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "getting",
+    "how",
+    "i",
+    "in",
+    "into",
+    "is",
+    "it",
+    "my",
+    "not",
+    "now",
+    "of",
+    "on",
+    "or",
+    "over",
+    "that",
+    "the",
+    "this",
+    "to",
+    "until",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "who",
+    "why",
+    "will",
+    "with",
+    "without",
+    "you",
+    "your",
+}
 
 
 def environment_values(path):
@@ -67,50 +122,31 @@ def translation_schema():
     return {
         "type": "OBJECT",
         "properties": {
-            "terms": {
-                "type": "ARRAY",
-                "description": "원문에서 한글로 옮기거나 표기를 통일할 고유명사(기업·제품·서비스·프로젝트·인명 등)의 원어와 한국어 표기 대조 목록. 원어 철자와 발음이 정확히 맞는지 확인한 표기만 적고, 불확실하면 원어를 그대로 적는다.",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "source": {
-                            "type": "STRING",
-                            "description": "원문에 등장한 고유명사 원어 철자.",
-                        },
-                        "ko": {
-                            "type": "STRING",
-                            "description": "철자·발음을 원어와 대조한 최종 한국어 표기(또는 유지할 원어).",
-                        },
-                    },
-                    "required": ["source", "ko"],
-                    "propertyOrdering": ["source", "ko"],
-                },
-            },
             "summary_ko": {
                 "type": "STRING",
-                "description": "제공된 본문 또는 사이트 설명문에 근거한 한국어 요약. terms의 표기를 일관되게 사용한다. 설명문을 특정 사건의 근거로 확대하지 않는다. 자료가 비었거나 접근 안내 또는 메뉴뿐이면 빈 문자열.",
+                "description": "제공된 본문 또는 사이트 설명문에 근거한 한국어 요약. 설명문을 특정 사건의 근거로 확대하지 않는다. 자료가 비었거나 접근 안내 또는 메뉴뿐이면 빈 문자열.",
             },
             "title_ko": {
                 "type": "STRING",
-                "description": "원제목의 정보와 문장 형태를 보존한 한국어 기사 제목. terms의 표기를 일관되게 사용한다. 서술문은 동작이나 상태를 완결된 비존대 서술어로 표현하며 메모처럼 줄이지 않는다. 명사형은 원제목이 명사구일 때만 허용한다. 본문의 정보를 추가하지 않는다.",
+                "description": "원제목의 정보와 문장 형태를 보존한 한국어 기사 제목. 일반 영어 표현은 반드시 한국어로 번역하고 끝에 마침표(.)를 붙이지 않는다. 서술문은 완결된 비존대 서술어로 표현하며 명사형으로 줄이지 않는다. 명사형은 원제목이 명사구일 때만 허용한다. 본문의 정보를 추가하지 않는다.",
             },
         },
-        "required": ["terms", "summary_ko", "title_ko"],
-        "propertyOrdering": ["terms", "summary_ko", "title_ko"],
+        "required": ["summary_ko", "title_ko"],
+        "propertyOrdering": ["summary_ko", "title_ko"],
     }
 
 
 def generation_config(model):
     settings = {
-        "maxOutputTokens": 4096,
+        "maxOutputTokens": 2048,
         "responseMimeType": "application/json",
         "responseSchema": translation_schema(),
     }
 
     if model.startswith("gemini-3"):
-        settings["thinkingConfig"] = {"thinkingLevel": "MEDIUM"}
+        settings["thinkingConfig"] = {"thinkingLevel": "LOW"}
     elif model.startswith("gemini-2.5-flash"):
-        settings["thinkingConfig"] = {"thinkingBudget": 1024}
+        settings["thinkingConfig"] = {"thinkingBudget": 512}
 
     return settings
 
@@ -159,7 +195,7 @@ def request_content(request):
                     f"LLM request failed (attempts: {attempt + 1}): {reason}"
                 ) from None
 
-        delay = 2 ** (attempt + 1) + uniform(0, 1)
+        delay = min(30, 2 ** (attempt + 1)) + uniform(0, 1.5)
         print(
             f"warning: LLM request failed ({reason}); "
             f"retry {attempt + 1}/{MAX_REQUEST_RETRIES} in {delay:.1f}s",
@@ -183,48 +219,101 @@ def generate_content(api_key, model, payload):
     return json.loads(body)
 
 
+def looks_untranslated(original, translated):
+    if not isinstance(translated, str) or HANGUL_RE.search(translated):
+        return False
+
+    body = HN_TAG_RE.sub("", HN_PREFIX_RE.sub("", original.strip())).strip()
+    words = [word.lower() for word in LATIN_WORD_RE.findall(body)]
+
+    if len(words) >= 3:
+        return True
+
+    return any(word in ENGLISH_PROSE_WORDS for word in words)
+
+
 def translation_result(response):
     candidates = response.get("candidates", [])
 
-    if len(candidates) != 1 or candidates[0].get("finishReason") != "STOP":
+    if len(candidates) != 1:
+        raise ValueError("LLM did not return a candidate; previous feed preserved")
+
+    finish_reason = candidates[0].get("finishReason")
+
+    if finish_reason != "STOP":
         raise ValueError(
-            "LLM did not complete the translations; previous feed preserved"
+            f"LLM did not complete the translations ({finish_reason}); "
+            "previous feed preserved"
         )
 
     parts = candidates[0].get("content", {}).get("parts", [])
     text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
     result = json.loads(text)
 
-    if (
-        not isinstance(result, dict)
-        or set(result) != {"terms", "summary_ko", "title_ko"}
-        or not isinstance(result["terms"], list)
-    ):
-        raise ValueError(
-            "LLM response must contain terms, summary_ko, and title_ko only"
-        )
+    if not isinstance(result, dict) or set(result) != {"summary_ko", "title_ko"}:
+        raise ValueError("LLM response must contain summary_ko and title_ko only")
 
+    return result
+
+
+def build_translation_payload(model, title, excerpt, *, force_korean_title=False):
+    source = json.dumps({"title": title, "excerpt": excerpt}, ensure_ascii=False)
+    extra = (
+        " 주의: 이전 응답에서 title_ko가 영어 원문 그대로 반환되었습니다."
+        " 고유명사·접두어·태그를 제외한 영어 표현을 반드시 자연스러운 한국어로 번역하세요."
+        if force_korean_title
+        else ""
+    )
+    request_text = (
+        "## 기사 자료\n" + source + "\n\n## 작업\n"
+        "위 자료만 근거로 본문을 한국어로 요약한 뒤, 그 맥락으로 원제목의 뜻을 해석해 한국어로 번역하세요. "
+        "제목에는 원제목에 없는 정보를 추가하지 말고, 끝에 마침표(.)를 붙이지 마세요."
+        + extra
+        + " 지정된 JSON만 반환하세요."
+    )
     return {
-        "summary_ko": result["summary_ko"],
-        "title_ko": result["title_ko"],
+        "systemInstruction": {"parts": [{"text": translation_instructions()}]},
+        "contents": [{"role": "user", "parts": [{"text": request_text}]}],
+        "generationConfig": generation_config(model),
     }
 
 
 def generate_translation(title, excerpt):
     api_key, model = configuration()
-    source = json.dumps({"title": title, "excerpt": excerpt}, ensure_ascii=False)
-    request_text = (
-        "## 기사 자료\n" + source + "\n\n## 작업\n"
-        "위 자료만 근거로 먼저 고유명사 표기를 terms에 정리한 뒤 본문을 한국어로 요약하고, "
-        "그 맥락으로 원제목의 뜻을 해석해 번역하세요. "
-        "제목에는 원제목에 없는 정보를 추가하지 마세요. "
-        "지정된 JSON만 반환하세요."
-    )
-    payload = {
-        "systemInstruction": {"parts": [{"text": translation_instructions()}]},
-        "contents": [{"role": "user", "parts": [{"text": request_text}]}],
-        "generationConfig": generation_config(model),
-    }
-    response = generate_content(api_key, model, payload)
+    force_korean_title = False
 
-    return translation_result(response)
+    for attempt in range(MAX_TRANSLATION_ATTEMPTS):
+        payload = build_translation_payload(
+            model,
+            title,
+            excerpt,
+            force_korean_title=force_korean_title,
+        )
+
+        try:
+            response = generate_content(api_key, model, payload)
+            result = translation_result(response)
+        except ValueError as error:
+            if attempt + 1 < MAX_TRANSLATION_ATTEMPTS and "did not complete" in str(
+                error
+            ):
+                print(
+                    f"warning: {error}; retrying translation",
+                    file=sys.stderr,
+                )
+                continue
+            raise
+
+        if attempt + 1 < MAX_TRANSLATION_ATTEMPTS and looks_untranslated(
+            title, result.get("title_ko")
+        ):
+            print(
+                f"warning: untranslated title returned for {title!r}; retrying",
+                file=sys.stderr,
+            )
+            force_korean_title = True
+            continue
+
+        return result
+
+    raise ValueError("LLM translation failed")
